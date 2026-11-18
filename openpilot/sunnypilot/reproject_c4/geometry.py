@@ -10,6 +10,9 @@ output pixel samples the 3X frames.
 
 import numpy as np
 
+from openpilot.common.transformations.camera import view_frame_from_device_frame
+from openpilot.common.transformations.orientation import rot_from_euler
+
 
 # A lens maps a ray (a direction from the camera) to a pixel. A ray at angle theta off the lens's axis lands r px from
 # the image center (cx, cy), where f is the focal length in px and the k's are the lens's distortion:
@@ -29,6 +32,19 @@ OS_NARROW = {"f": 1156.5, "cx": 672.0, "cy": 380.0, "k1": -0.030}
 # against this lens, and moving a lens's center slightly looks like turning the camera slightly, so the two only line up
 # when used together
 AR_OX_WIDE_POP = {"f": 597.732, "cx": 963.936, "cy": 603.959, "k": (-0.011968, 0.024043, -0.0091132), "tc": 1.51354}
+
+POP_ROTATION = (0.0154781, -0.0225994, -0.00068013)  # rotvec: the 3X wide points ~1.3° right of and ~0.9° below the narrow
+
+def rotvec_from_wide_from_device_euler(euler):
+  """The model's wide_from_device_euler (device frame: roll, pitch, yaw) as a camera-axes rotvec (x≈pitch, y≈yaw, z≈roll)."""
+  V = view_frame_from_device_frame
+  return tuple(float(v) for v in rotvec_from_rot(V @ rot_from_euler(euler) @ V.T))
+
+def rotvec_from_rot(M):
+  a = np.arccos(np.clip((np.trace(M) - 1) / 2, -1, 1))
+  if a < 1e-9:
+    return np.zeros(3)
+  return a / (2 * np.sin(a)) * np.array([M[2, 1] - M[1, 2], M[0, 2] - M[2, 0], M[1, 0] - M[0, 1]])
 
 # the 3X wide is used out to 92 deg off its axis, as a real comma 4 wide fades out at ~91-95 deg (the 3X lens is only measured
 # to ~87 deg, so its last few degrees are the straight line past tc); rays further out are left empty. A ray's z is the cosine

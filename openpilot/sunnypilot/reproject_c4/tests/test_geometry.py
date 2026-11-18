@@ -7,10 +7,12 @@ See the LICENSE.md file in the root directory for more details.
 import numpy as np
 
 from openpilot.common.test import OpenpilotTestCase
+from openpilot.common.transformations.camera import view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
-from openpilot.sunnypilot.reproject_c4.geometry import (AR_OX_NARROW, AR_OX_WIDE_POP, OS_NARROW, OS_WIDE, calib_from_rotvec,
-                                                         fisheye_pixels_from_rays, fisheye_rays_from_pixels, nv12_index, pinhole_pixels_from_rays,
-                                                         pinhole_rays_from_pixels, rot_from_rotvec, sample_grid, sample_points)
+from openpilot.sunnypilot.reproject_c4.geometry import (AR_OX_NARROW, AR_OX_WIDE_POP, OS_NARROW, OS_WIDE, POP_ROTATION, calib_from_rotvec,
+                                                        fisheye_pixels_from_rays, fisheye_rays_from_pixels, nv12_index,
+                                                        pinhole_pixels_from_rays, pinhole_rays_from_pixels, rot_from_rotvec,
+                                                        rotvec_from_rot, rotvec_from_wide_from_device_euler, sample_grid, sample_points)
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 FISHEYES = {"OS_WIDE": (OS_WIDE, (1344, 760)), "AR_OX_WIDE_POP": (AR_OX_WIDE_POP, (1928, 1208))}
@@ -174,3 +176,24 @@ class TestGeometry(OpenpilotTestCase):
     idx, valid = nv12_index(np.array([[3.1, 0.5], [0.5, 2.1]]), 6, 4, stride, uv_offset, True)
     self.assertFalse(valid.any())
     self.assertTrue(((idx >= uv_offset) & (idx < uv_offset + 2 * stride)).all())
+
+  def test_rotvec_from_rot(self):
+    # rotvec_from_rot undoes rot_from_rotvec, down to no rotation at all
+    rng = np.random.default_rng(0)
+    for v in [np.zeros(3), np.array([1e-7, -2e-7, 3e-7]), np.array(POP_ROTATION), *rng.uniform(-1, 1, (50, 3))]:
+      np.testing.assert_allclose(rotvec_from_rot(rot_from_rotvec(v)), v, atol=1e-12, rtol=0)
+
+  def test_rotvec_from_wide_from_device_euler(self):
+    # a ray in the narrow camera's axes turns into the wide camera's axes as the onroad view's wide_from_device turns the device frame
+    V = view_frame_from_device_frame
+    rng = np.random.default_rng(0)
+    for euler in rng.uniform(-0.1, 0.1, (20, 3)):
+      p = rng.normal(size=3)
+      R = rot_from_rotvec(rotvec_from_wide_from_device_euler(euler))
+      np.testing.assert_allclose(R @ (V @ p), V @ rot_from_euler(euler) @ p, atol=1e-12, rtol=0)
+
+    # one angle at a time keeps its axis: device roll, pitch and yaw are rotations about the camera's z, x and y
+    for i, axis in enumerate((2, 0, 1)):
+      euler, rotvec = np.zeros(3), np.zeros(3)
+      euler[i], rotvec[axis] = 0.05, 0.05
+      np.testing.assert_allclose(rotvec_from_wide_from_device_euler(euler), rotvec, atol=1e-15, rtol=0)
