@@ -495,7 +495,32 @@ struct GpsLocationSP @0xcb9fd56c7057593a {
   fused @8 :Bool;  # false while passing the raw fix through
 }
 
-struct CustomReserved11 @0xc2243c65e0340384 {
+struct ReprojectCalibrationSP @0xc2243c65e0340384 {
+  # reprojectcalibd: the 3X->comma 4 reprojection's narrow->wide rotation, 2 Hz and on every change. Rotations are rotvecs
+  # in radians (x=pitch, y=yaw, z=roll)
+  enum Status {
+    waiting @0;   # no fit accepted yet; why says what it waits for
+    fitting @1;   # at least one fit accepted, more to come
+    fitted @2;    # applied is this unit's fit (calibrationd holds until then)
+    ready @3;     # converged: reprojectd swaps target in, then saves it
+  }
+  enum Why {
+    none @0;
+    cameras @1;
+    model @2;
+    speed @3;
+    straight @4;
+    pair @5;
+    features @6;  # the last frame had too little texture to fit
+  }
+  status @0 :Status;
+  why @1 :Why;
+  pct @2 :UInt8;             # progress of the fit, 0-100
+  mean @3 :List(Float32);    # component-wise median of the accepted fits
+  lastFrameId @4 :UInt32;    # the narrow camera frame the last fit ran on
+  lastAccepted @5 :Bool;
+  applied @6 :List(Float64); # the rotation reprojectd runs
+  target @7 :List(Float64);  # ready: the fitted rotation, exact (reprojectd saves it as it is, and compares against it)
 }
 
 struct CustomReserved12 @0x9ccdc8676701b412 {
