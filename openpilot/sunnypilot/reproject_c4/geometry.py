@@ -35,6 +35,10 @@ AR_OX_WIDE_POP = {"f": 597.732, "cx": 963.936, "cy": 603.959, "k": (-0.011968, 0
 # of its angle off axis.
 WIDE_MIN_Z = np.cos(np.radians(92.0))
 
+FEATHER_PX = 50  # composite seam width in comma 4 narrow px (50 over 24, by eye on drive clips)
+
+UV_FILL = 128
+
 def calib_from_rotvec(rotvec):
   """The 3X lenses sample_points looks up, with this unit's narrow->wide rotation vector."""
   return {"wide": AR_OX_WIDE_POP, "narrow": AR_OX_NARROW, "rotvec": tuple(float(v) for v in rotvec)}
@@ -153,3 +157,5 @@ def nv12_index(xy, src_w, src_h, stride, uv_offset, chroma):
   y = np.clip(y, 0, h - 1)
   idx = (uv_offset + y * stride + 2 * x) if chroma else (y * stride + x)
   return idx, valid
+
+C4_CAM = (1344, 760)  # the comma 4 narrow/wide frame the stage produces, the size the big model's pkl is keyed by
