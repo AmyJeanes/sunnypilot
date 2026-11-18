@@ -8,7 +8,7 @@ See the LICENSE.md file in the root directory for more details.
 The 3X's cameras as a comma 4's. Reprojects camerad's narrow and wide frames into the comma 4 geometry on the QCOM GPU
 (reproject_c4: the wide as the surround, the narrow as the sharp inset) and serves the pair as VisionIPC streams "reproject"
 (narrow = the composite, wide), with camerad's frame ids and timestamps, so modeld runs comma's big model on them as it would
-on a mici. It publishes nothing: the stage's timing goes to the log as a summary a minute
+on a mici. The seam exposure meter lives here. It publishes nothing: the stage's timing goes to the log as a summary a minute
 (reprojectd.stage).
 
 Every comma 4 output pixel is traced through the comma 4 lens to a ray, rotated onto the 3X camera axes and looked up in
@@ -30,8 +30,8 @@ from msgq.visionipc import VisionIpcClient, VisionIpcServer
 from openpilot.common.realtime import config_realtime_process
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.reproject_c4.cameras import recv_pair
-from openpilot.sunnypilot.reproject_c4.geometry import C4_CAM
-from openpilot.sunnypilot.reproject_c4.meter import exposure_gain, exposure_match
+from openpilot.sunnypilot.reproject_c4.geometry import C4_CAM, calib_from_rotvec
+from openpilot.sunnypilot.reproject_c4.meter import SeamMeter, exposure_gain
 from openpilot.sunnypilot.reproject_c4.rotation import load_rotation, read_rotation
 from openpilot.sunnypilot.reproject_c4.kernel import Reprojector
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
@@ -48,6 +48,7 @@ class Stage:
                      + ('fitted' if read_rotation() else 'seeded from CalibrationParams / the fleet median'))
     self.rp = Reprojector(src_wh, 'QCOM')
     self.rp.set_rotation(self.rotation)
+    self.meter = SeamMeter(SeamMeter.geometry(src_wh, C4_CAM, calib_from_rotvec(self.rotation)))
     self._src_tensors: dict[int, Tensor] = {}
     self.out = np.zeros((2, self.rp.body), np.uint8)  # composite, wide: the stage writes here, the server copies into its ring
     self.rp.bind(self.out[1], self.out[0])
@@ -61,12 +62,17 @@ class Stage:
     return self._src_tensors[ptr]
 
   def run(self, wide, narrow) -> None:
-    """Reproject this frame pair with the current seam match."""
+    """Reproject this frame pair with the seam match measured on the last one (measure). The match is filtered over frames,
+    so a frame's lag does not show."""
     t0 = time.perf_counter()
     self.rp(self.src_tensor(wide), self.src_tensor(narrow), self.match)
     Device['QCOM'].synchronize()
     self.time = time.perf_counter() - t0
 
+  def measure(self, wide, narrow, model_gain: float) -> None:
+    """The seam match for the next pair, measured on this one once it is served: off the frame's latency, in the time before
+    the next pair (a measurement takes longer than the stage on the GPU)."""
+    self.match = self.meter.update(np.frombuffer(wide.data, dtype=np.uint8), np.frombuffer(narrow.data, dtype=np.uint8), model_gain)
 
 def main():
   sm = messaging.SubMaster(['narrowRoadCameraState', 'wideRoadCameraState'])
@@ -99,13 +105,13 @@ def main():
       continue
     buf_n, buf_w = pair
     sm.update(0)
-    # the sensors' exposure settings: the seam match until it is measured
+    # the sensors' exposure settings: the seam match falls back to them when its ring is unusable
     ncs, wcs = sm['narrowRoadCameraState'], sm['wideRoadCameraState']
     g = exposure_gain(ncs.gain * ncs.integLines, wcs.gain * wcs.integLines) if sm.seen['narrowRoadCameraState'] and sm.seen['wideRoadCameraState'] else 1.0
-    stage.match = exposure_match(g)
     stage.run(buf_w, buf_n)
     server.send(NARROW, stage.out[0], narrow.frame_id, narrow.timestamp_sof, narrow.timestamp_eof)
     server.send(WIDE, stage.out[1], wide.frame_id, wide.timestamp_sof, wide.timestamp_eof)
+    stage.measure(buf_w, buf_n, g)
     n += 1
     stage_ms.append(stage.time * 1e3)
     if time.monotonic() - summary_t >= 60.0:
