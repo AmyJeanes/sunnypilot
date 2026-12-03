@@ -4,7 +4,8 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-Lens models for the comma 3X and comma 4 cameras, and turning a rotation vector into a rotation matrix.
+Lens models for the comma 3X and comma 4 cameras, turning a rotation vector into a rotation matrix, and where each comma 4
+output pixel samples the 3X frames.
 """
 
 import numpy as np
@@ -28,6 +29,15 @@ OS_NARROW = {"f": 1156.5, "cx": 672.0, "cy": 380.0, "k1": -0.030}
 # against this lens, and moving a lens's center slightly looks like turning the camera slightly, so the two only line up
 # when used together
 AR_OX_WIDE_POP = {"f": 597.732, "cx": 963.936, "cy": 603.959, "k": (-0.011968, 0.024043, -0.0091132), "tc": 1.51354}
+
+# the 3X wide is used out to 92 deg off its axis, as a real comma 4 wide fades out at ~91-95 deg (the 3X lens is only measured
+# to ~87 deg, so its last few degrees are the straight line past tc); rays further out are left empty. A ray's z is the cosine
+# of its angle off axis.
+WIDE_MIN_Z = np.cos(np.radians(92.0))
+
+def calib_from_rotvec(rotvec):
+  """The 3X lenses sample_points looks up, with this unit's narrow->wide rotation vector."""
+  return {"wide": AR_OX_WIDE_POP, "narrow": AR_OX_NARROW, "rotvec": tuple(float(v) for v in rotvec)}
 
 def _fisheye_radius(theta, lens):
   """r / f for rays theta rad off the fisheye's axis."""
@@ -100,3 +110,46 @@ def rot_from_rotvec(rotvec):
   x, y, z = rotvec / angle
   cross = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])  # cross @ v is the cross product of the axis with v
   return np.eye(3) + np.sin(angle) * cross + (1 - np.cos(angle)) * (cross @ cross)
+
+def sample_points(out_cam, px, scale, calib):
+  """Where comma 4 `out_cam` ("wide" or "narrow") pixels px (..., 2) sample the 3X frames: (wide_xy, narrow_xy), each (..., 2).
+
+  px are full-resolution comma 4 px; the results are 3X px times `scale` (0.5 for the half-resolution chroma planes). A pixel
+  the 3X lens can't see comes back as (-1, -1); one it sees outside its frame is left as is, for nv12_index to mark invalid.
+  narrow_xy is only meaningful for the narrow output: the wide output's outer rays land back on the 3X narrow's frame."""
+  if out_cam == "wide":
+    rays = fisheye_rays_from_pixels(px, OS_WIDE)
+  elif out_cam == "narrow":
+    rays = pinhole_rays_from_pixels(px, OS_NARROW)
+  else:
+    raise ValueError(f"out_cam must be 'wide' or 'narrow', not {out_cam!r}")
+  # both comma 4 outputs are rendered in the 3X narrow camera's axes; the unit's rotation turns their rays into the 3X wide's
+  rays_in_wide = rays @ rot_from_rotvec(calib["rotvec"]).T
+  wide_xy = fisheye_pixels_from_rays(rays_in_wide, calib["wide"]) * scale
+  wide_xy[rays_in_wide[..., 2] < WIDE_MIN_Z] = -1
+  # only meaningful for the narrow output: the wide output's outer rays go past where the 3X narrow's barrel distortion turns
+  # back (~44 deg) and some land back in its frame (~54-61 deg), on other rays' pixels
+  narrow_xy = pinhole_pixels_from_rays(rays, calib["narrow"]) * scale
+  narrow_xy[rays[..., 2] <= 0] = -1  # behind the narrow camera
+  return wide_xy, narrow_xy
+
+def sample_grid(out_cam, w, h, scale, calib):
+  """sample_points for every pixel of a w x h comma 4 `out_cam` plane (scale 0.5 for the half-size chroma planes)."""
+  xs, ys = np.meshgrid((np.arange(w) + 0.5) / scale, (np.arange(h) + 0.5) / scale)
+  return sample_points(out_cam, np.stack([xs, ys], -1), scale, calib)
+
+def nv12_index(xy, src_w, src_h, stride, uv_offset, chroma):
+  """Byte offsets into a src_w x src_h NV12 frame of the pixels nearest float coords xy (..., 2), and whether each is in frame.
+
+  Luma coords index the Y plane. Chroma coords (chroma=True) are in the half-resolution UV plane, which starts uv_offset bytes in,
+  and give each U byte (its V is the next byte). Points outside the frame get valid False and an offset clamped into it,
+  so callers can read every point and mask the invalid ones afterwards."""
+  xy = np.clip(np.nan_to_num(xy, nan=-1.0), -1e6, 1e6)  # rays near 90 deg off a pinhole's axis land enormously far out
+  x = np.round(xy[..., 0] - 0.5).astype(np.int64)  # pixel i's center is at i + 0.5
+  y = np.round(xy[..., 1] - 0.5).astype(np.int64)
+  w, h = (src_w // 2, src_h // 2) if chroma else (src_w, src_h)
+  valid = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+  x = np.clip(x, 0, w - 1)
+  y = np.clip(y, 0, h - 1)
+  idx = (uv_offset + y * stride + 2 * x) if chroma else (y * stride + x)
+  return idx, valid
